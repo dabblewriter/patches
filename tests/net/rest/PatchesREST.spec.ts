@@ -1515,6 +1515,51 @@ describe('PatchesREST', () => {
       }
     });
 
+    it('going offline mid-mint reads disconnected, and coming back online opens fresh with the cursor', async () => {
+      let release!: (v: any) => void;
+      globalThis.fetch = vi
+        .fn()
+        .mockImplementationOnce(() => new Promise(resolve => (release = resolve)))
+        .mockResolvedValue({
+          ok: true,
+          status: 200,
+          statusText: 'OK',
+          json: () => Promise.resolve({ token: 'tok-2' }),
+        });
+
+      const stale = rest.connect('42');
+      expect(rest.state).toBe('connecting');
+      await flush(); // the mint's POST is in flight
+      const onOnline = vi.mocked(onlineState.onOnlineChange).mock.calls[0][0];
+
+      onOnline(false);
+      expect(rest.state).toBe('disconnected');
+
+      // The superseded mint settling during the offline spell opens nothing and keeps the state.
+      release({ ok: true, status: 200, statusText: 'OK', json: () => Promise.resolve({ token: 'tok-1' }) });
+      await stale;
+      expect(MockEventSource.instances.length).toBe(0);
+      expect(rest.state).toBe('disconnected');
+
+      onOnline(true);
+      expect(rest.state).toBe('connecting');
+      await flush();
+      expect(MockEventSource.latest.url).toBe(
+        'https://api.example.com/events/test-client-123?token=tok-2&lastEventId=42'
+      );
+    });
+
+    it('a mint that settles while offline (no listener event yet) also reads disconnected', async () => {
+      const p = rest.connect('42');
+      (onlineState as any).isOffline = true;
+      try {
+        await p;
+        expect(rest.state).toBe('disconnected');
+      } finally {
+        (onlineState as any).isOffline = false;
+      }
+    });
+
     it('a mint refused with CLIENT_ID_IN_USE is not retried (the id can never succeed)', async () => {
       vi.useFakeTimers();
       try {

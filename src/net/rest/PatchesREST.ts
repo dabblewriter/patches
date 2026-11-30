@@ -276,13 +276,15 @@ export class PatchesREST implements PatchesConnection {
       token => {
         if (this._opening !== opening) return; // Superseded: disconnected while minting.
         this._opening = null;
-        if (!this.shouldBeConnected || this.eventSource || onlineState.isOffline) return;
+        if (!this.shouldBeConnected || this.eventSource) return;
+        if (onlineState.isOffline) return this._setState('disconnected');
         return this._openStream(lastEventId, token);
       },
       err => {
         if (this._opening !== opening) return;
         this._opening = null;
-        if (!this.shouldBeConnected || onlineState.isOffline) return;
+        if (!this.shouldBeConnected) return;
+        if (onlineState.isOffline) return this._setState('disconnected');
         this._setState('error');
         // The id belongs to another user (onClientIdRejected has fired): a retry with it
         // can never succeed, so stop here rather than re-POST every backoff step. The app
@@ -915,6 +917,12 @@ export class PatchesREST implements PatchesConnection {
           this._cancelReconnect();
           if (this.eventSource) {
             this._teardownStream();
+            this._setState('disconnected');
+          } else if (this._opening) {
+            // Mid-mint: supersede the mint (it opens nothing when it settles) so the
+            // state reads `disconnected` for the offline spell, and the online
+            // transition above starts a fresh open that reports `connecting`.
+            this._opening = null;
             this._setState('disconnected');
           }
         }

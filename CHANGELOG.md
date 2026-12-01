@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.35.1](https://github.com/dabblewriter/patches/compare/v0.35.0...v0.35.1) (2026-12-01)
+
+
+### Bug Fixes
+
+* **client:** place every getDoc read before awaiting any (DAB-2190) ([fd77978](https://github.com/dabblewriter/patches/commit/fd77978bb2dddaa2baf47ba12ab7ce8781688e93))
+* **client:** place every getDoc read before awaiting any (DAB-2190) ([cf4e96d](https://github.com/dabblewriter/patches/commit/cf4e96d772301bf0a7973c4cbe5aae05713fe012))
+
 ## [0.35.0](https://github.com/dabblewriter/patches/compare/v0.34.2...v0.35.0) (2026-11-30)
 
 

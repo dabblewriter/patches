@@ -167,17 +167,26 @@ export class OTIndexedDBStore implements OTClientStore {
       'readonly'
     );
 
-    const docMeta = await docsStore.get<TrackedDoc>(docId);
+    // Place every read now, while the transaction is certainly active, and await them together.
+    // Awaiting one before placing the next leaves a gap in which the browser can deactivate the
+    // transaction (a nested event loop, or WebKit committing early), and the next read then
+    // throws TransactionInactiveError (DABBLE-WRITER-3-15C).
+    const [docMeta, snapshot, allCommitted, pending] = await Promise.all([
+      docsStore.get<TrackedDoc>(docId),
+      snapshots.get<Snapshot>(docId),
+      committedChanges.getAll<StoredChange>([docId, 0], [docId, Infinity]),
+      pendingChanges.getAll<StoredChange>([docId, 0], [docId, Infinity]),
+    ]);
     if (docMeta?.deleted) {
       await tx.complete();
       return undefined;
     }
 
-    const snapshot = await snapshots.get<Snapshot>(docId);
-    // Lower bound excludes the snapshot rev — a change at rev == snapshot.rev is already
-    // baked into the snapshot state and would double-apply
-    const committed = await committedChanges.getAll<StoredChange>([docId, (snapshot?.rev ?? 0) + 1], [docId, Infinity]);
-    const pending = await pendingChanges.getAll<StoredChange>([docId, 0], [docId, Infinity]);
+    // Skip changes at or below the snapshot rev — they are already baked into the snapshot
+    // state and would double-apply. The snapshot isn't known when the read is placed, so the
+    // range is filtered here rather than bounded in the query.
+    const snapshotRev = snapshot?.rev ?? 0;
+    const committed = allCommitted.filter(change => change.rev > snapshotRev);
 
     if (!snapshot && !committed.length && !pending.length) return undefined;
 

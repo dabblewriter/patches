@@ -162,16 +162,21 @@ export class LWWIndexedDBStore implements LWWClientStore {
       'readonly'
     );
 
-    const docMeta = await docsStore.get<TrackedDoc>(docId);
+    // Place every read now, while the transaction is certainly active, and await them together.
+    // Awaiting one before placing the next leaves a gap in which the browser can deactivate the
+    // transaction (a nested event loop, or WebKit committing early), and the next read then
+    // throws TransactionInactiveError (DABBLE-WRITER-3-1JY, -ZE).
+    const [docMeta, snapshot, committed, sending, pending] = await Promise.all([
+      docsStore.get<TrackedDoc>(docId),
+      snapshots.get<Snapshot>(docId),
+      committedOps.getAll<CommittedOp>([docId, ''], [docId, '\uffff']),
+      sendingChanges.get<SendingChange>(docId),
+      pendingOps.getAll<PendingOp>([docId, ''], [docId, '\uffff']),
+    ]);
     if (docMeta?.deleted) {
       await tx.complete();
       return undefined;
     }
-
-    const snapshot = await snapshots.get<Snapshot>(docId);
-    const committed = await committedOps.getAll<CommittedOp>([docId, ''], [docId, '\uffff']);
-    const sending = await sendingChanges.get<SendingChange>(docId);
-    const pending = await pendingOps.getAll<PendingOp>([docId, ''], [docId, '\uffff']);
 
     if (!snapshot && !committed.length && !pending.length && !sending) {
       await tx.complete();

@@ -910,7 +910,11 @@ export class PatchesREST implements PatchesConnection {
       this.onlineUnsubscriber = onlineState.onOnlineChange(isOnline => {
         if (isOnline && this.shouldBeConnected && !this.eventSource) {
           // Carry the cursor so a short offline spell resumes off the replay buffer.
-          this.connect(this._lastEventId);
+          this.connect(this._lastEventId).catch(() => {
+            // connect() handles its own failure (state 'error' + backoff reconnect) and then
+            // rethrows for an awaiting caller; this listener has none, so the rejection stops
+            // here, as in `_scheduleReconnect` (DAB-2270).
+          });
         } else if (!isOnline) {
           // Going offline: cancel any pending backoff reconnect and tear down the stream.
           // The online transition above rebuilds it when connectivity returns.

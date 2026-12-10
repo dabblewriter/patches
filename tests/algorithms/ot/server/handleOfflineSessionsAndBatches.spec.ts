@@ -215,6 +215,20 @@ describe('handleOfflineSessionsAndBatches', () => {
       );
     });
 
+    it('leaves an old trailing session open when it belongs to a batch upload', async () => {
+      // Split pieces keep the original change's createdAt, so an offline-made piece is old here
+      // and its upload may still continue in the next request.
+      const now = 10_000_000;
+      const changes = [
+        { ...createChange('1', 6, 1000), batchId: 'b1' },
+        { ...createChange('2', 7, 1100), batchId: 'b1' },
+      ];
+
+      await handleOfflineSessionsAndBatches(mockStore, sessionTimeoutMillis, 'doc1', changes, 'offline-branch', now);
+
+      expect(mockStore.createVersion).not.toHaveBeenCalled();
+    });
+
     it('still seals a trailing session that is older than the timeout', async () => {
       const now = 10_000_000;
       const changes = [createChange('1', 6, 1000), createChange('2', 7, 1100)];

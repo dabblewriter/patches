@@ -18,12 +18,14 @@ import { findLatestMainVersion } from './getSnapshotAtRevision.js';
  * @param docId Document ID
  * @param changes The incoming changes
  * @param origin The origin for version metadata
- * @param now Server time. When given, a trailing session still within the session timeout of
- *   `now` is left unversioned: it is still live, and the request that brought it may be one
- *   piece of a larger upload (a split change, a multi-batch flush) whose later pieces have not
- *   landed yet. Sealing it here would version a half-applied upload — a torn snapshot that reads
- *   as data loss in Version History (DAB-1263). The regular session-gap / change-count versioning
- *   in `commitChanges` picks the tail up once it is complete. Omit to seal every session
+ * @param now Server time. When given, the trailing session is left unversioned if it belongs to
+ *   a `batchId` upload or is still within the session timeout of `now`: either way the request
+ *   that brought it may be one piece of a larger upload (a split change, a multi-batch flush)
+ *   whose later pieces have not landed yet. Sealing it here would version a half-applied upload —
+ *   a torn snapshot that reads as data loss in Version History (DAB-1263). Recency alone can't
+ *   tell: every piece of a split change keeps the original's `createdAt`, so a change made offline
+ *   looks old in every request. The regular session-gap / change-count versioning in
+ *   `commitChanges` picks the tail up once the upload is complete. Omit to seal every session
  *   (historical imports, whose timestamps are not compared against server time).
  */
 export async function handleOfflineSessionsAndBatches(
@@ -49,8 +51,12 @@ export async function handleOfflineSessionsAndBatches(
     const isLastChange = i === changes.length;
     const timeDiff = isLastChange ? Infinity : changes[i].createdAt - changes[i - 1].createdAt;
 
-    // A trailing session that is still live stays open for the regular versioning to close.
-    if (isLastChange && now !== undefined && now - changes[i - 1].createdAt <= sessionTimeoutMillis) break;
+    // A trailing session that may continue in a later request stays open for the regular
+    // versioning to close.
+    if (isLastChange && now !== undefined) {
+      const tail = changes[i - 1];
+      if (tail.batchId || now - tail.createdAt <= sessionTimeoutMillis) break;
+    }
 
     // Session boundary: gap exceeds timeout or we've processed all changes
     if (timeDiff > sessionTimeoutMillis || isLastChange) {

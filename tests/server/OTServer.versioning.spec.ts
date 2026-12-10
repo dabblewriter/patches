@@ -138,6 +138,32 @@ describe('OTServer versioning', () => {
       });
     });
 
+    it('versions an offline-made split upload once, not between its pieces', async () => {
+      // Every piece keeps the original change's createdAt, so a change made offline and uploaded
+      // later looks old in every request — and like a session gap before each piece after the first.
+      const madeAt = Date.now() - 2 * SESSION_MS;
+      const offline = (baseRev: number, rev: number, ops: JSONPatchOp[]) =>
+        ({ ...batched(baseRev, rev, ops), createdAt: madeAt }) as Change;
+      await server.commitChanges(DOC, [offline(0, 1, [{ op: 'replace', path: '', value: { words: [] } }])]);
+      await server.commitChanges(DOC, [
+        offline(1, 2, [{ op: 'add', path: '/words/-', value: 'one' }]),
+        offline(1, 3, [{ op: 'add', path: '/words/-', value: 'two' }]),
+      ]);
+      await server.commitChanges(DOC, [offline(3, 4, [{ op: 'add', path: '/words/-', value: 'three' }])]);
+
+      expect(await store.listVersions(DOC, {})).toEqual([]);
+
+      // The first commit after the upload sees the gap and versions the upload whole.
+      await server.commitChanges(DOC, [createChange(4, 5, [{ op: 'add', path: '/words/-', value: 'four' }])]);
+
+      const versions = await store.listVersions(DOC, {});
+      expect(versions).toHaveLength(1);
+      expect(versions[0]).toMatchObject({ startRev: 1, endRev: 4 });
+      expect(JSON.parse((await store.loadVersionState(DOC, versions[0].id))!)).toEqual({
+        words: ['one', 'two', 'three'],
+      });
+    });
+
     it('does not cut the upload at a change-count boundary', async () => {
       server = new OTServer(store, { maxChangesPerVersion: 2 });
       await uploadInThreePieces();

@@ -749,7 +749,8 @@ describe('commitChanges', () => {
       sessionTimeoutMillis,
       'doc1',
       [rebased],
-      'offline-branch'
+      'offline-branch',
+      expect.any(Number) // server time: a live trailing session stays open
     );
     expect(mockStore.saveChanges).toHaveBeenCalledWith('doc1', [rebased]);
   });
@@ -826,7 +827,8 @@ describe('commitChanges', () => {
       sessionTimeoutMillis,
       'doc1',
       changes,
-      'main' // Fast-forward: origin is 'main'
+      'main', // Fast-forward: origin is 'main'
+      expect.any(Number) // server time: a live trailing session stays open
     );
   });
 
@@ -849,7 +851,8 @@ describe('commitChanges', () => {
       sessionTimeoutMillis,
       'doc1',
       changes,
-      'offline-branch' // Divergent: origin is 'offline-branch'
+      'offline-branch', // Divergent: origin is 'offline-branch'
+      expect.any(Number) // server time: a live trailing session stays open
     );
   });
 
@@ -869,7 +872,8 @@ describe('commitChanges', () => {
       sessionTimeoutMillis,
       'doc1',
       changes,
-      'main' // Fast-forward: origin is 'main'
+      'main', // Fast-forward: origin is 'main'
+      expect.any(Number) // server time: a live trailing session stays open
     );
   });
 

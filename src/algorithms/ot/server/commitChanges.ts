@@ -255,8 +255,13 @@ export async function commitChanges(
     // them would under-fire and let the boundary slip past. Take the max of both as a safe
     // upper bound — over-firing only ever costs one extra listVersions read.
     const projectedTipRev = Math.max(initialRev + changes.length, changes[changes.length - 1].rev!);
+    // Never on a continuation of the upload that ended the log: the tip is then the middle of
+    // that upload, and a version there is a torn, half-applied snapshot (DAB-1263). The backlog
+    // it leaves is versioned by the next boundary crossing or session gap.
+    const continuesUpload = !!batchId && lastChange.batchId === batchId;
     const crossesBoundary =
       maxChangesPerVersion > 0 &&
+      !continuesUpload &&
       Math.floor(initialRev / maxChangesPerVersion) < Math.floor(projectedTipRev / maxChangesPerVersion);
 
     // The boundary check is pure arithmetic over values already in hand, so non-boundary
@@ -265,6 +270,10 @@ export async function commitChanges(
       await catchUpVersions(store, docId, lastChange.rev, maxChangesPerVersion, sessionGap);
     }
   }
+
+  // Server time for leaving a still-live trailing batch session unversioned (see
+  // handleOfflineSessionsAndBatches). A historical import seals every session it carries.
+  const liveNow = options?.historicalImport ? undefined : serverNow;
 
   // 3. Retry loop: read current state, transform, and save. On RevConflictError
   //    (another instance committed the same rev), re-read and retry.
@@ -400,7 +409,7 @@ export async function commitChanges(
         await store.saveChanges(docId, toSave);
         reportNormalizations(docId, normalized.normalizations, options);
         if (!offlineSessionsHandled) {
-          await handleOfflineSessionsAndBatches(store, sessionTimeoutMillis, docId, toSave, 'main');
+          await handleOfflineSessionsAndBatches(store, sessionTimeoutMillis, docId, toSave, 'main', liveNow);
           offlineSessionsHandled = true;
         }
         return { catchupChanges, newChanges: toSave, docReloadRequired: reloadRequired };
@@ -455,7 +464,14 @@ export async function commitChanges(
         // poisons getDoc's reported rev and never gets cleaned up.
         if (isOfflineOrBatch && !offlineSessionsHandled) {
           const origin = options?.historicalImport ? 'main' : 'offline-branch';
-          await handleOfflineSessionsAndBatches(store, sessionTimeoutMillis, docId, transformedChanges, origin);
+          await handleOfflineSessionsAndBatches(
+            store,
+            sessionTimeoutMillis,
+            docId,
+            transformedChanges,
+            origin,
+            liveNow
+          );
           offlineSessionsHandled = true;
         }
       }

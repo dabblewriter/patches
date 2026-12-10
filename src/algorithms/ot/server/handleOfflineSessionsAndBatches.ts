@@ -18,13 +18,21 @@ import { findLatestMainVersion } from './getSnapshotAtRevision.js';
  * @param docId Document ID
  * @param changes The incoming changes
  * @param origin The origin for version metadata
+ * @param now Server time. When given, a trailing session still within the session timeout of
+ *   `now` is left unversioned: it is still live, and the request that brought it may be one
+ *   piece of a larger upload (a split change, a multi-batch flush) whose later pieces have not
+ *   landed yet. Sealing it here would version a half-applied upload — a torn snapshot that reads
+ *   as data loss in Version History (DAB-1263). The regular session-gap / change-count versioning
+ *   in `commitChanges` picks the tail up once it is complete. Omit to seal every session
+ *   (historical imports, whose timestamps are not compared against server time).
  */
 export async function handleOfflineSessionsAndBatches(
   store: OTStoreBackend,
   sessionTimeoutMillis: number,
   docId: string,
   changes: Change[],
-  origin: 'main' | 'offline-branch' = 'offline-branch'
+  origin: 'main' | 'offline-branch' = 'offline-branch',
+  now?: number
 ) {
   // Find the last main version at or before the batch's first change to use as the initial
   // parent. This anchors the session chain to the main timeline; unanchored, the first
@@ -40,6 +48,9 @@ export async function handleOfflineSessionsAndBatches(
   for (let i = 1; i <= changes.length; i++) {
     const isLastChange = i === changes.length;
     const timeDiff = isLastChange ? Infinity : changes[i].createdAt - changes[i - 1].createdAt;
+
+    // A trailing session that is still live stays open for the regular versioning to close.
+    if (isLastChange && now !== undefined && now - changes[i - 1].createdAt <= sessionTimeoutMillis) break;
 
     // Session boundary: gap exceeds timeout or we've processed all changes
     if (timeDiff > sessionTimeoutMillis || isLastChange) {

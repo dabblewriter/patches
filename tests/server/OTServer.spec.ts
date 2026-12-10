@@ -301,7 +301,8 @@ describe('OTServer', () => {
         expect.any(Number), // sessionTimeoutMillis
         'doc1',
         [mockChange],
-        'main' // Fast-forward: origin is 'main'
+        'main', // Fast-forward: origin is 'main'
+        expect.any(Number) // server time: a live trailing session stays open
       );
     });
 
@@ -318,7 +319,8 @@ describe('OTServer', () => {
         expect.any(Number), // sessionTimeoutMillis
         'doc1',
         [mockChange],
-        'offline-branch' // Divergent: origin is 'offline-branch'
+        'offline-branch', // Divergent: origin is 'offline-branch'
+        expect.any(Number) // server time: a live trailing session stays open
       );
     });
 

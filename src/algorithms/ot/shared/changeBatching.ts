@@ -40,7 +40,11 @@ export type OversizedOpReason =
   | 'delta-op'
   /** A `replace`/`add` whose value is a string or array, not a structure to pull text out of. */
   | 'value-not-object'
-  /** A `replace`/`add` object value with no text deltas to extract. */
+  /**
+   * A `replace`/`add` object value with no text deltas to extract and nothing nested to cut it on
+   * (or one that may not be cut on its keys: a `soft` op, or an append to `-`). The path and bytes
+   * can belong to a nested `add` an earlier key split produced, not to the op the caller wrote.
+   */
   | 'value-no-text'
   /** A single code point of an insert (possibly a surrogate pair) that still measures over budget. */
   | 'insert-chunk';
@@ -395,7 +399,9 @@ function verifyPieces(pieces: Change[], orig: Change, ctx: SplitContext, pass: n
  * Break a single Change into multiple Changes so that the storage size never exceeds `ctx.maxBytes`.
  *
  * @param verifyPass - Re-split depth; see {@link verifyPieces}
- * @param knownExactSize - The caller's own measurement of `orig`, when it already has one
+ * @param knownExactSize - The caller's own measurement of `orig`, when it already has one, or a
+ *   size scaled from one (see {@link splitObjectByKeys}). It must not understate a change that is
+ *   over budget, since it decides whether to split at all.
  */
 function breakSingleChange(orig: Change, ctx: SplitContext, verifyPass = 0, knownExactSize?: number): Change[] {
   // Measuring a whole-document change means compressing megabytes, so reuse the caller's
@@ -441,7 +447,9 @@ function breakSingleChange(orig: Change, ctx: SplitContext, verifyPass = 0, know
     // measured size. One real measurement per oversized op is bounded — it was measuring on
     // *every* op that made this quadratic.
     if (group.length === 0 && estimator.storage(withOpsBytes(envelope, opBytes, 1)) > ctx.maxBytes) {
-      const soloSize = getSizeForStorage({ ...orig, ops: [op] }, ctx.sizeCalculator);
+      // A one-op change is the op on its own: reuse the measurement rather than compress it again.
+      const soloSize =
+        orig.ops.length === 1 ? exactSize : getSizeForStorage({ ...orig, ops: [op] }, ctx.sizeCalculator);
       if (soloSize > ctx.maxBytes) {
         // We have a single op that's too big - can only be @txt op with large delta
         if (op.op === '@txt' && op.value) {
@@ -454,7 +462,7 @@ function breakSingleChange(orig: Change, ctx: SplitContext, verifyPass = 0, know
           continue;
         } else if (op.op === 'replace' || op.op === 'add') {
           // For replace/add operations with large value payloads, try to split the value if it's a string or array
-          const pieces = breakLargeValueOp(orig, op, rev, ctx);
+          const pieces = breakLargeValueOp(orig, op, rev, ctx, soloSize);
           byOps.push(...pieces);
           if (pieces.length > 0) {
             rev = pieces[pieces.length - 1].rev + 1;
@@ -691,9 +699,17 @@ function stripTextDeltas(value: any, basePath: string, textOps: JSONPatchOp[]): 
   // Recurse into object properties
   const result: Record<string, any> = {};
   for (const [key, val] of Object.entries(value)) {
-    result[key] = stripTextDeltas(val, `${basePath}/${escapePathComponent(key)}`, textOps);
+    setOwn(result, key, stripTextDeltas(val, `${basePath}/${escapePathComponent(key)}`, textOps));
   }
   return result;
+}
+
+/**
+ * Set `key` as an own enumerable property. Plain assignment of `__proto__` (an ordinary own key in
+ * JSON-parsed data) sets the prototype instead, and the key drops out of the value.
+ */
+function setOwn(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
 }
 
 /**
@@ -709,7 +725,13 @@ function stripTextDeltas(value: any, basePath: string, textOps: JSONPatchOp[]): 
  * Non-object values (strings, arrays), and objects with nothing nested to cut on, have no seam, so
  * they go through `guardUnsplittable`: reported, and refused once past `maxUnsplittableBytes`.
  */
-function breakLargeValueOp(origChange: Change, op: JSONPatchOp, startRev: number, ctx: SplitContext): Change[] {
+function breakLargeValueOp(
+  origChange: Change,
+  op: JSONPatchOp,
+  startRev: number,
+  ctx: SplitContext,
+  opSize: number
+): Change[] {
   const value = op.value;
   const asIs = (reason: OversizedOpReason) => {
     const piece = deriveNewChange(origChange, startRev, [op]);
@@ -727,7 +749,7 @@ function breakLargeValueOp(origChange: Change, op: JSONPatchOp, startRev: number
   const strippedValue = stripTextDeltas(value, op.path, textOps);
 
   if (textOps.length === 0) {
-    return splitObjectByKeys(origChange, op, startRev, ctx) ?? asIs('value-no-text');
+    return splitObjectByKeys(origChange, op, startRev, ctx, opSize) ?? asIs('value-no-text');
   }
 
   // Build a combined Change: structural op with stubs + all @txt ops
@@ -746,36 +768,58 @@ function breakLargeValueOp(origChange: Change, op: JSONPatchOp, startRev: number
 }
 
 /**
- * Cut a large `replace`/`add` of an object on its keys: the op carries the object with its nested
- * objects left out, and each nested object follows as its own `add` at its own path, in the same
- * change. `breakSingleChange` then groups those ops into pieces, and recurses into any nested
- * object that is still too large on its own.
+ * Cut a large `replace`/`add` of an object on its keys: the op carries the object with each nested
+ * object replaced by an empty `{}` placeholder, and each nested object follows as its own `add` at
+ * its own path, in the same change. `breakSingleChange` then groups those ops into pieces, and
+ * recurses into any nested object that is still too large on its own.
  *
  * A whole-document `add ""` is the case this exists for: duplicating a large project writes the
  * whole copy as one op, and once its text is pulled out as `@txt` ops the structure that is left
  * (thousands of docs) can still be over the budget, with nothing else to cut on.
  *
  * The pieces are sequential, like every other split: replaying them in order builds the same
- * value, because each nested `add` lands in an object an earlier op already created. Any `@txt`
+ * value, because each nested `add` replaces a placeholder an earlier op already created. Any `@txt`
  * ops the caller extracted come after the structural op in the change, so they still follow the
  * object they write into.
  *
- * Returns null when there is no seam: no nested non-empty object, or a `soft` op (a soft write is
- * skipped when the path exists, and its nested adds would then overwrite what is there).
+ * The placeholders are load-bearing. Without them an object made only of nested objects would go
+ * out as `add <path> {}`, which `isSoftOp` treats as soft: skipped wherever the path exists, so
+ * the nested adds would merge into the old object (or into an existing array element) instead of
+ * replacing it. They also keep every key present while only some pieces have landed, so an upload
+ * that stops between pieces leaves `docs: {}` on the server rather than no `docs` at all.
+ *
+ * Returns null when there is no seam: no nested non-empty object, a `soft` op (a soft write is
+ * skipped when the path exists, and its nested adds would then overwrite what is there), or an
+ * append to `-` (nested paths under `<array>/-` mean whatever element is last when they apply,
+ * not the one this op appended).
+ *
+ * @param opSize - The caller's measurement of `op` alone in `origChange`
  */
-function splitObjectByKeys(origChange: Change, op: JSONPatchOp, startRev: number, ctx: SplitContext): Change[] | null {
-  if (op.soft) return null;
+function splitObjectByKeys(
+  origChange: Change,
+  op: JSONPatchOp,
+  startRev: number,
+  ctx: SplitContext,
+  opSize: number
+): Change[] | null {
+  if (op.soft || op.path.endsWith('/-')) return null;
   const skeleton: Record<string, unknown> = {};
   const nested: JSONPatchOp[] = [];
   for (const [key, val] of Object.entries(op.value as Record<string, unknown>)) {
-    if (val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0) {
-      nested.push({ op: 'add', path: `${op.path}/${escapePathComponent(key)}`, value: val });
-    } else {
-      skeleton[key] = val;
-    }
+    const cut = !!val && typeof val === 'object' && !Array.isArray(val) && Object.keys(val).length > 0;
+    if (cut) nested.push({ op: 'add', path: `${op.path}/${escapePathComponent(key)}`, value: val });
+    setOwn(skeleton, key, cut ? {} : val);
   }
   if (nested.length === 0) return null;
-  return breakSingleChange(deriveNewChange(origChange, startRev, [{ ...op, value: skeleton }, ...nested]), ctx);
+
+  const split = deriveNewChange(origChange, startRev, [{ ...op, value: skeleton }, ...nested]);
+  // Measuring `split` would compress the same payload the caller just measured, once more per level
+  // of nesting (on the main thread: DAB-931). Scale the caller's measurement by JSON size instead:
+  // it only steers where to cut, and `verifyPieces` measures every piece for real. `split` carries
+  // everything `op` did plus paths and placeholders, so this can't understate it.
+  const soloJSON = getJSONByteSize({ ...origChange, ops: [op] });
+  const scaledSize = soloJSON > 0 ? Math.max(opSize, (opSize * getJSONByteSize(split)) / soloJSON) : opSize;
+  return breakSingleChange(split, ctx, 0, scaledSize);
 }
 
 function deriveNewChange(origChange: Change, rev: number, ops: JSONPatchOp[]) {

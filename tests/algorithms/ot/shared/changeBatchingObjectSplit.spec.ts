@@ -8,6 +8,7 @@ import {
   type OversizedOpReport,
 } from '../../../../src/algorithms/ot/shared/changeBatching';
 import { applyPatch } from '../../../../src/json-patch/applyPatch';
+import { isSoftOp } from '../../../../src/json-patch/utils/softWrites';
 import type { Change } from '../../../../src/types';
 
 /**
@@ -26,22 +27,33 @@ const createChange = (ops: any[], rev = 1): Change => ({
   committedAt: 0,
 });
 
-/** A project-shaped document: many docs, each a small structure, and no text at all. */
-function structureOnlyProject(docCount: number) {
+/** A map of many docs, each a small structure: every value is a non-empty object. */
+function docsMap(docCount: number): Record<string, any> {
   const docs: Record<string, any> = {};
-  const children: string[] = [];
   for (let i = 0; i < docCount; i++) {
     const id = `doc${i}`;
-    children.push(id);
     docs[id] = { id, type: 'scene', title: `Scene number ${i}`, meta: { status: 'draft', tags: ['a', 'b'] } };
   }
-  return { id: 'p1', type: 'novel', children, docs: { ...docs, 'a/b~c': { id: 'a/b~c', title: 'escaped key' } } };
+  return docs;
 }
 
-/** Apply pieces in order, the way the server commits them. */
-function applyPieces(pieces: Change[]): any {
-  return pieces.reduce((state, piece) => applyPatch(state, piece.ops, { strict: true }), undefined as any);
+/** A project-shaped document: many docs, each a small structure, and no text at all. */
+function structureOnlyProject(docCount: number) {
+  const docs = docsMap(docCount);
+  return {
+    id: 'p1',
+    type: 'novel',
+    children: Object.keys(docs),
+    docs: { ...docs, 'a/b~c': { id: 'a/b~c', title: 'escaped key' } },
+  };
 }
+
+/** Apply pieces in order, the way the server commits them, starting from `initial`. */
+function applyPieces(pieces: Change[], initial?: any): any {
+  return pieces.reduce((state, piece) => applyPatch(state, piece.ops, { strict: true }), initial);
+}
+
+const structuralOps = (pieces: Change[]) => pieces.flatMap(p => p.ops).filter(op => op.op !== '@txt');
 
 describe('splitting a large object value with no text', () => {
   let reports: OversizedOpReport[];
@@ -131,5 +143,86 @@ describe('splitting a large object value with no text', () => {
     expect(applyPieces([{ ...pieces[0], ops: [{ op: 'add', path: '', value: {} }] }, ...pieces])).toEqual({
       data: value,
     });
+  });
+
+  it('replaces an existing object instead of merging into it, when every key is a nested object', () => {
+    // Every value under /docs is an object, so without placeholders the skeleton would be `add /docs {}`,
+    // a soft write: skipped because /docs exists, leaving `stale` behind.
+    const docs = docsMap(400);
+    const maxBytes = 5_000;
+
+    const pieces = breakChanges([createChange([{ op: 'add', path: '/docs', value: docs }])], maxBytes);
+
+    expect(pieces.length).toBeGreaterThan(1);
+    expect(structuralOps(pieces).filter(isSoftOp)).toEqual([]);
+    const result = applyPieces(pieces, { docs: { stale: { id: 'stale' } } });
+    expect(result.docs.stale).toBeUndefined();
+    expect(result).toEqual({ docs });
+  });
+
+  it('inserts a new array element instead of writing into the one at that index', () => {
+    const value = docsMap(400);
+    const maxBytes = 5_000;
+
+    const pieces = breakChanges([createChange([{ op: 'add', path: '/list/1', value }])], maxBytes);
+
+    expect(pieces.length).toBeGreaterThan(1);
+    expect(applyPieces(pieces, { list: [{ id: 'first' }, { id: 'last' }] })).toEqual({
+      list: [{ id: 'first' }, value, { id: 'last' }],
+    });
+  });
+
+  it('keeps every key present while only some pieces have landed', () => {
+    const project = structureOnlyProject(400);
+    const pieces = breakChanges([createChange([{ op: 'add', path: '', value: project }])], 5_000);
+
+    let state: any;
+    for (const piece of pieces) {
+      state = applyPatch(state, piece.ops, { strict: true });
+      expect(Object.keys(state)).toEqual(Object.keys(project));
+      expect(state.docs).toBeTypeOf('object');
+    }
+  });
+
+  it('does not cut an append on its keys: nested paths under `-` would hit whatever is last', () => {
+    const value = docsMap(400);
+    const op = { op: 'add', path: '/list/-', value };
+
+    const pieces = breakChanges([createChange([op])], 5_000);
+
+    expect(pieces).toHaveLength(1);
+    expect(pieces[0].ops).toEqual([op]);
+    expect(reports).toEqual([expect.objectContaining({ path: '/list/-', reason: 'value-no-text' })]);
+  });
+
+  it('keeps an own `__proto__` key in the skeleton and in the text-stripped value', () => {
+    const project: any = JSON.parse(JSON.stringify(structureOnlyProject(400)).replace('{', '{"__proto__":"leaf",'));
+    project.docs.doc7.body = { content: new Delta().insert('Some prose.\n') };
+    expect(Object.keys(project)).toContain('__proto__');
+
+    const pieces = breakChanges([createChange([{ op: 'add', path: '', value: project }])], 5_000);
+
+    const root = pieces[0].ops[0];
+    expect(root.path).toBe('');
+    expect(Object.keys(root.value)).toContain('__proto__');
+    expect(JSON.stringify(root.value)).toContain('"__proto__":"leaf"');
+  });
+
+  it('measures each oversized object once, not again for every level it is cut on', () => {
+    const project = structureOnlyProject(400);
+    const maxBytes = 5_000;
+    const sizes: number[] = [];
+    const sizeCalculator = (data: unknown) => {
+      const size = getJSONByteSize(data);
+      sizes.push(size);
+      return size;
+    };
+
+    const pieces = breakChanges([createChange([{ op: 'add', path: '', value: project }])], maxBytes, sizeCalculator);
+
+    // One measurement of the whole change, one of the `/docs` op once it is on its own. Each piece
+    // is then measured by `verifyPieces`, all of them under budget.
+    expect(sizes.filter(size => size > maxBytes)).toHaveLength(2);
+    expect(applyPieces(pieces)).toEqual(project);
   });
 });

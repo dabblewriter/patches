@@ -1549,6 +1549,36 @@ describe('PatchesREST', () => {
       );
     });
 
+    it('coming back online when the mint fails without a response leaves no unhandled rejection (DAB-2270)', async () => {
+      const unhandled: unknown[] = [];
+      const onUnhandled = (reason: unknown) => unhandled.push(reason);
+      const proc = (globalThis as any).process;
+      proc.on('unhandledRejection', onUnhandled);
+      vi.useFakeTimers();
+      try {
+        const p = rest.connect('42');
+        await vi.advanceTimersByTimeAsync(0);
+        MockEventSource.latest.simulateOpen();
+        await p;
+        const onOnline = vi.mocked(onlineState.onOnlineChange).mock.calls[0][0];
+
+        onOnline(false);
+        expect(rest.state).toBe('disconnected');
+
+        // The browser fires `online` before the network is really back: the mint's POST fails.
+        globalThis.fetch = vi.fn().mockRejectedValue(new TypeError('Failed to fetch'));
+        onOnline(true);
+        vi.useRealTimers();
+        await new Promise(resolve => setTimeout(resolve, 10));
+
+        expect(rest.state).toBe('error');
+        expect(unhandled).toEqual([]);
+      } finally {
+        vi.useRealTimers();
+        proc.off('unhandledRejection', onUnhandled);
+      }
+    });
+
     it('a mint that settles while offline (no listener event yet) also reads disconnected', async () => {
       const p = rest.connect('42');
       (onlineState as any).isOffline = true;

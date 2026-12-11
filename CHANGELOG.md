@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.35.1](https://github.com/dabblewriter/patches/compare/v0.35.0...v0.35.1) (2026-12-11)
+
+
+### Bug Fixes
+
+* **batching:** keep {} placeholders when splitting an object on its keys ([d23d970](https://github.com/dabblewriter/patches/commit/d23d97013751da8c22c89b67ec484b2457b82b5a))
+* **batching:** split a large object add/replace on its keys (DAB-2160) ([37da9e5](https://github.com/dabblewriter/patches/commit/37da9e5cac0fa3c0a24ecf5e5f2520ab07553d1e))
+* **client:** place every getDoc read before awaiting any (DAB-2190) ([fd77978](https://github.com/dabblewriter/patches/commit/fd77978bb2dddaa2baf47ba12ab7ce8781688e93))
+* **client:** place every getDoc read before awaiting any (DAB-2190) ([cf4e96d](https://github.com/dabblewriter/patches/commit/cf4e96d772301bf0a7973c4cbe5aae05713fe012))
+* **net:** catch the online listener's reconnect so a failed mint isn't unhandled (DAB-2270) ([8dcafa3](https://github.com/dabblewriter/patches/commit/8dcafa3097e1c2cc07938baa0ae867827d208f9c))
+* **net:** catch the online listener's reconnect so a failed mint isn't unhandled (DAB-2270) ([f96b0b1](https://github.com/dabblewriter/patches/commit/f96b0b17f09d5ffadcc2f4fc8d3d6f29cb0af957))
+* **net:** settle a JSON-RPC call when the transport's async send fails (DAB-2083) ([c88339b](https://github.com/dabblewriter/patches/commit/c88339b7bf573453a492b60db7b606572e8d7933))
+* **ot:** stop versioning a split upload between its pieces ([776a014](https://github.com/dabblewriter/patches/commit/776a014ce2dc887b90fb8df7d6582adfd851b94f))
+* **ot:** stop versioning a split upload between its pieces ([e4a367d](https://github.com/dabblewriter/patches/commit/e4a367d51afa787dc3da3108b7ce6b387badeab3))
+
 ## [0.35.0](https://github.com/dabblewriter/patches/compare/v0.34.2...v0.35.0) (2026-11-30)
 
 

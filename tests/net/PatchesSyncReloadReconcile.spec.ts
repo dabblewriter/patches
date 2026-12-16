@@ -61,6 +61,7 @@ describe('PatchesSync._reloadDocFromServer — reconcile window (FINDING-5)', ()
       getChangesSince: vi.fn(async (_id: string, rev: number) => [c6, c7, c8].filter(c => c.rev > rev)),
     });
     sync = new PatchesSync(patches, connection as any);
+    (sync as any)._started = true;
     const reconcileSpy = vi.spyOn(algorithm, 'reconcilePending');
 
     await (sync as any)._reloadDocFromServer('doc1', algorithm);
@@ -96,6 +97,7 @@ describe('PatchesSync._reloadDocFromServer — reconcile window (FINDING-5)', ()
       getDoc: vi.fn(async () => ({ state: { title: 'v5', n: 0 }, rev: 5, changes: [] })),
     });
     sync = new PatchesSync(patches, connection as any);
+    (sync as any)._started = true;
     const reconcileSpy = vi.spyOn(algorithm, 'reconcilePending');
 
     await (sync as any)._reloadDocFromServer('doc1', algorithm);

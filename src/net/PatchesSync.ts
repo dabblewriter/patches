@@ -731,8 +731,8 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
    * the default for reconnects now, DAB-941): the server is replaying the committed
    * gap over the stream and restored this client's subscriptions server-side, so the
    * pass re-subscribes only docs missing a subscription (DAB-865) and flushes only
-   * docs that need work — local pending, a latched error, or a doc handed over from
-   * parked recovery (`_recoveryCarryover`). Tombstones are drained on EVERY pass: a
+   * docs that need work — local pending, a latched error, never loaded on this device, or
+   * handed over from parked recovery (`_recoveryCarryover`). Tombstones are drained on EVERY pass: a
    * delete deferred while offline must not wait for a cold pass that may never come.
    * A resume stays on 'synced' unless there is something to flush, so a clean
    * hand-off never flashes 'syncing'.
@@ -852,14 +852,20 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       // On resume the replay covers clean docs, so sync only those still holding local
       // pending (a mint a predecessor or this tab persisted but never flushed), showing
       // an error (an exhausted ladder with nothing pending arms no re-probe, so this pass
-      // is its only re-attempt), or handed over from a disconnect's parked recovery —
-      // reconnects resume by default now (DAB-941). A cold connect syncs every doc.
+      // is its only re-attempt), handed over from a disconnect's parked recovery —
+      // reconnects resume by default now (DAB-941) — or never loaded at all: the replay
+      // only carries new changes, so a first download that a page reload interrupted has
+      // nothing else to restart it (DAB-2382). A cold connect syncs every doc.
       // hasPending was just read into syncedEntries above.
       carryover = this._recoveryCarryover;
       this._recoveryCarryover = new Set();
       const flushIds = resume
         ? syncIds.filter(
-            id => syncedEntries[id]?.hasPending || syncedEntries[id]?.syncStatus === 'error' || carryover.has(id)
+            id =>
+              syncedEntries[id]?.hasPending ||
+              syncedEntries[id]?.syncStatus === 'error' ||
+              !syncedEntries[id]?.isLoaded ||
+              carryover.has(id)
           )
         : syncIds;
 
@@ -1023,7 +1029,10 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       // rejecting, the finally never runs and the loop stays dormant until the next
       // connection-state or online event re-arms it.
       await this.syncPendingBranchMetas();
-      for (const docId of [...this.trackedDocs]) {
+      // Local work goes first: pulls run one at a time and a large one can take minutes on a
+      // slow link, which must not hold up unsent edits or deletes.
+      const pendingIds = await this._trackedDocsWithPending();
+      for (const docId of pendingIds) {
         // The stream may establish mid-pass (hand off to syncAllKnownDocs cleanly),
         // or disconnect()/offline may land mid-pass (stop sending immediately).
         if (this.state.connected || !this._canSend()) return;
@@ -1041,6 +1050,11 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
           await this._drainTombstone(doc);
         }
       }
+      for (const docId of [...this.trackedDocs]) {
+        if (pendingIds.has(docId)) continue;
+        if (this.state.connected || !this._canSend()) return;
+        await this.syncDoc(docId);
+      }
       // Report an honest global posture after a full pass: 'synced' only when every
       // tracked doc came through clean (per-doc failures latch their own docStates and
       // keep their own retry/reprobe machinery running).
@@ -1056,6 +1070,28 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
     } finally {
       this._scheduleDegradedSync();
     }
+  }
+
+  /** Tracked docs holding unsent local work, according to the store. */
+  private async _trackedDocsWithPending(): Promise<Set<string>> {
+    const pending = new Set<string>();
+    const bulk = new Map<ClientAlgorithm, Set<string> | null>();
+    for (const docId of [...this.trackedDocs]) {
+      if (this.state.connected || !this._canSend()) break;
+      try {
+        const algorithm = this._getAlgorithm(docId);
+        if (!bulk.has(algorithm)) {
+          bulk.set(algorithm, null); // what a failed read leaves behind: ask per doc instead
+          const ids = await algorithm.listDocIdsWithPending?.();
+          if (ids) bulk.set(algorithm, new Set(ids));
+        }
+        if (bulk.get(algorithm)?.has(docId) ?? (await algorithm.hasPending(docId))) pending.add(docId);
+      } catch (err) {
+        // Only the order is at stake: the doc still gets its turn with the pulls.
+        console.warn(`Could not read pending state for doc ${docId}`, err);
+      }
+    }
+    return pending;
   }
 
   /** Arm the next degraded-mode pass; no-op whenever it doesn't apply (see `_syncAllDegraded`). */
@@ -1170,6 +1206,7 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
         committedRevAtEntry = await algorithm.getCommittedRev(docId);
         if (committedRevAtEntry) {
           const serverChanges = await this.connection.getChangesSince(docId, committedRevAtEntry);
+          this._assertStillSyncing(docId);
           if (serverChanges.length > 0) {
             await this._applyServerChangesToDoc(docId, serverChanges);
           }
@@ -1237,6 +1274,7 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       // re-probe, and any reconnect's syncAllKnownDocs. Genuine doc-level failures
       // (coded 4xx/5xx, apply failures) latch below as before.
       if (isNetworkError(failure) || isAbortError(failure)) {
+        if (!this.trackedDocs.has(docId)) return; // untracked mid-sync: nothing left to recover
         this._deferDocToConnectionRecovery(docId, baseDoc, pending, syncError);
         return;
       }
@@ -1310,7 +1348,8 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
    * `resolvedChanges` extends the resolved set with changes the caller already knows the
    * server committed (e.g. a batch answered with docReloadRequired).
    *
-   * Two races with the in-flight fetch are also handled:
+   * Three races with the in-flight fetch, which can run for minutes on a slow link, are also
+   * handled:
    *
    * - A committed-change broadcast landing mid-fetch can't be applied — the store may not have
    *   the doc yet, so the algorithm would drop it silently while the doc still reports
@@ -1323,6 +1362,9 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
    *   (the brand-new-doc hydration path), flush at the true baseRev instead of installing,
    *   keeping the server in the loop (it rejects root ops on an existing doc and heals the
    *   rest via docReloadRequired).
+   * - The doc may be untracked, this instance stopped, or the shared store hydrated past the
+   *   fetched snapshot by another instance that took over. Installing then would resurrect the
+   *   doc or rewind the store under its new owner, so the snapshot is dropped.
    */
   protected async _reloadDocFromServer(
     docId: string,
@@ -1334,7 +1376,9 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
     try {
       // Read the rev the local committed state (and thus pending) sits on BEFORE overwriting it.
       const baseRev = await algorithm.getCommittedRev(docId);
+      this._assertStillSyncing(docId);
       const snapshot = await this.connection.getDoc(docId);
+      this._assertStillSyncing(docId);
       if (flushPendingFirst && snapshot.rev > 0 && (await algorithm.hasPending(docId))) {
         await this.flushDoc(docId);
         // A foreign broadcast that landed during the flush was parked in the reload buffer
@@ -1364,6 +1408,17 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       // the stores make the same cast to install `changes`; older/LWW transports may omit it.)
       const installedChanges = (snapshot as PatchesSnapshot).changes;
       const installedRev = installedChanges?.length ? installedChanges[installedChanges.length - 1].rev : snapshot.rev;
+      if (flushPendingFirst) {
+        // Hydrating an empty store: if it is no longer empty, another instance got there first.
+        const storeRev = await algorithm.getCommittedRev(docId);
+        if (storeRev > baseRev && storeRev >= installedRev) {
+          this._updateDocSyncState(docId, { committedRev: storeRev });
+          const stored = await algorithm.loadDoc(docId);
+          if (stored) this._applySnapshotPreservingPending(docId, stored, []);
+          await this._drainReloadBuffer(docId, storeRev);
+          return;
+        }
+      }
       // A resolved change (the batch a docReloadRequired answer confirmed) leaves the pending
       // queue here. One the tail echoes stays through the reconcile: the rebase drops it by id
       // and advances the foreign tail through it before transforming the rest of the queue.
@@ -1380,6 +1435,7 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
         // Changes past the installed head are excluded: the envelope doesn't contain them, so
         // the normal catch-up path will deliver them and rebase pending against them itself.
         committedTail = (await this.connection.getChangesSince(docId, baseRev)).filter(c => c.rev <= installedRev);
+        this._assertStillSyncing(docId);
         const echoed = new Set(committedTail.map(c => c.id));
         unechoed = resolvedChanges.filter(c => !echoed.has(c.id));
       }
@@ -1420,6 +1476,17 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
   }
 
   /**
+   * Call after a read and before storing its result. Throws an AbortError when the doc was
+   * untracked or syncing was stopped while the read was in flight; `syncDoc` treats that as an
+   * interruption, so a doc still tracked is picked up by the next connect. Being offline is not
+   * a stop: this instance still owns the store, and a read that finished is worth keeping.
+   */
+  private _assertStillSyncing(docId: string): void {
+    if ((this._started || this.state.connected) && this.trackedDocs.has(docId)) return;
+    throw new DOMException(`Sync of doc ${docId} stopped while a read was in flight`, 'AbortError');
+  }
+
+  /**
    * Reconciles broadcasts parked in `_reloadBuffers` while `_reloadDocFromServer` was
    * fetching/flushing: a contiguous tail past `committedRev` applies directly, a gap pulls
    * the authoritative tail. Loops because applying is async and more may buffer meanwhile;
@@ -1437,6 +1504,7 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       if (tail.length > 0) {
         const contiguous = tail.every((c, i) => c.rev === committedRev + 1 + i);
         const changes = contiguous ? tail : await this.connection.getChangesSince(docId, committedRev);
+        this._assertStillSyncing(docId);
         if (changes.length > 0) {
           await this._applyServerChangesToDoc(docId, changes);
           committedRev = changes[changes.length - 1].rev;

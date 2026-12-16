@@ -1025,6 +1025,111 @@ describe('PatchesREST', () => {
     });
   });
 
+  describe('read timeout', () => {
+    /**
+     * fetch mock whose body delivers `chunks` one per `everyMs`, then closes — or goes silent
+     * when `stall` is set. Honors the request signal the way a real fetch body does.
+     */
+    function mockStreamingFetch(chunks: Uint8Array[], everyMs: number, stall = false) {
+      return vi.fn().mockImplementation((_url: string, { signal }: RequestInit) => {
+        let i = 0;
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            const timer = globalThis.setInterval(() => {
+              if (i < chunks.length) return controller.enqueue(chunks[i++]);
+              globalThis.clearInterval(timer);
+              if (!stall) controller.close();
+            }, everyMs);
+            signal!.addEventListener('abort', () => {
+              globalThis.clearInterval(timer);
+              controller.error(signal!.reason);
+            });
+          },
+        });
+        return Promise.resolve(new Response(body));
+      });
+    }
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+      // The native AbortSignal.timeout ignores fake timers, which would hide a total limit.
+      vi.spyOn(AbortSignal, 'timeout').mockImplementation(ms => {
+        const controller = new AbortController();
+        globalThis.setTimeout(() => controller.abort(new DOMException('timed out', 'TimeoutError')), ms);
+        return controller.signal;
+      });
+    });
+
+    afterEach(() => {
+      vi.restoreAllMocks();
+      vi.useRealTimers();
+    });
+
+    it('lets a slow download finish as long as data keeps arriving (DAB-2382)', async () => {
+      const doc = { state: { text: 'é'.repeat(20) }, rev: 7 };
+      const bytes = new TextEncoder().encode(JSON.stringify(doc));
+      // 3-byte chunks split the two-byte characters; 20s apart, far past 30s in total.
+      const chunks = Array.from({ length: Math.ceil(bytes.length / 3) }, (_, i) => bytes.slice(i * 3, i * 3 + 3));
+      globalThis.fetch = mockStreamingFetch(chunks, 20_000);
+
+      const result = rest.getDoc('doc1');
+      await vi.advanceTimersByTimeAsync(20_000 * (chunks.length + 1));
+
+      await expect(result).resolves.toEqual(doc);
+      expect(vi.getTimerCount()).toBe(0);
+    });
+
+    it('fails a download that stalls partway with a NetworkError', async () => {
+      globalThis.fetch = mockStreamingFetch([new TextEncoder().encode('{"rev":')], 1_000, true);
+
+      const settled = vi.fn();
+      const result = rest.getDoc('doc1').catch(err => {
+        settled();
+        return err;
+      });
+      await vi.advanceTimersByTimeAsync(30_000);
+      expect(settled).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1_000);
+
+      await expect(result).resolves.toMatchObject({ name: 'NetworkError', cause: { name: 'TimeoutError' } });
+    });
+
+    it('restarts the limit when the headers arrive', async () => {
+      const body = mockStreamingFetch([new TextEncoder().encode('{"rev":7}')], 25_000);
+      globalThis.fetch = vi.fn().mockImplementation(async (url: string, init: RequestInit) => {
+        await new Promise(resolve => globalThis.setTimeout(resolve, 20_000));
+        return body(url, init);
+      });
+
+      const result = rest.getDoc('doc1');
+      await vi.advanceTimersByTimeAsync(75_000);
+
+      await expect(result).resolves.toEqual({ rev: 7 });
+    });
+
+    it('fails a read whose response never starts', async () => {
+      globalThis.fetch = vi
+        .fn()
+        .mockImplementation(
+          (_url: string, { signal }: RequestInit) =>
+            new Promise((_, reject) => signal!.addEventListener('abort', () => reject(signal!.reason)))
+        );
+
+      const result = rest.getDoc('doc1').catch(err => err);
+      await vi.advanceTimersByTimeAsync(30_000);
+
+      await expect(result).resolves.toMatchObject({ name: 'NetworkError', cause: { name: 'TimeoutError' } });
+    });
+
+    it('keeps the fixed total limit on mutations', async () => {
+      globalThis.fetch = mockFetchResponse({ changes: [] });
+      await rest.commitChanges('doc1', []);
+      expect(AbortSignal.timeout).toHaveBeenCalledExactlyOnceWith(30_000);
+      await rest.getDoc('doc1');
+      expect(AbortSignal.timeout).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('subscribe retry (multi-instance misdirection)', () => {
     /** fetch mock that answers each call with the next response in the list (last repeats). */
     function mockFetchSequence(responses: Array<{ data: any; status?: number }>) {

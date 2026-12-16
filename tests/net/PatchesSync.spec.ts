@@ -427,6 +427,24 @@ describe('PatchesSync', () => {
       expect(seen).not.toContain('syncing');
     });
 
+    it('resume: downloads a doc this device never loaded, which the replay cannot cover (DAB-2382)', async () => {
+      mockAlgorithm.listDocs.mockResolvedValue([
+        { docId: 'doc1', committedRev: 0 },
+        { docId: 'doc2', committedRev: 5 },
+        { docId: 'doc3', committedRev: 0 },
+      ] as TrackedDoc[]);
+      mockAlgorithm.hasPending.mockResolvedValue(false);
+      // doc3 is empty on the server: rev 0, but this session already loaded it.
+      sync.docStates.state = {
+        doc3: { committedRev: 0, hasPending: false, syncStatus: 'synced', isLoaded: true },
+      };
+      const syncDocSpy = vi.spyOn(sync as any, 'syncDoc').mockResolvedValue(undefined);
+
+      await sync['syncAllKnownDocs']({ resume: true });
+
+      expect(syncDocSpy.mock.calls).toEqual([['doc1']]);
+    });
+
     it('resume: a clean doc showing an error keeps it and is re-attempted, not reset to synced (DAB-941)', async () => {
       mockAlgorithm.listDocs.mockResolvedValue([
         { docId: 'doc1', committedRev: 5 },
@@ -4338,6 +4356,33 @@ describe('PatchesSync', () => {
       expect(restConnection.deleteDoc).not.toHaveBeenCalledWith('doc1');
       // A replayed push for it after the confirm is dropped, as on a connected pass.
       expect((restSync as any)._confirmedDeletedDocs.has('gone')).toBe(true);
+    });
+
+    it('degraded pass sends local edits and deletes before starting any download (REST, DAB-2382)', async () => {
+      const { restConnection, restSync } = makeRestSync();
+      restSync['trackedDocs'] = new Set(['slow', 'edited']);
+      mockAlgorithm.hasPending.mockImplementation(async (id: string) => id === 'edited');
+      mockAlgorithm.listDocs.mockResolvedValue([{ docId: 'gone', committedRev: 1, deleted: true }] as TrackedDoc[]);
+      const order: string[] = [];
+      restConnection.deleteDoc.mockImplementation(async (id: string) => void order.push(`delete ${id}`));
+      vi.spyOn(restSync as any, 'syncDoc').mockImplementation(async (id: any) => void order.push(`sync ${id}`));
+
+      await (restSync as any)._syncAllDegraded();
+
+      expect(order).toEqual(['sync edited', 'delete gone', 'sync slow']);
+    });
+
+    it('degraded pass falls back to per-doc reads after one failed bulk pending read (REST)', async () => {
+      const { restSync } = makeRestSync();
+      restSync['trackedDocs'] = new Set(['a', 'b', 'c']);
+      const bulk = vi.fn().mockRejectedValue(new Error('store stalled'));
+      (mockAlgorithm as any).listDocIdsWithPending = bulk;
+      mockAlgorithm.hasPending.mockImplementation(async (id: string) => id === 'c');
+
+      const pending = await (restSync as any)._trackedDocsWithPending();
+
+      expect(bulk).toHaveBeenCalledTimes(1);
+      expect([...pending]).toContain('c');
     });
 
     it('degraded pass keeps a tombstone whose server delete fails, for the next pass (REST)', async () => {

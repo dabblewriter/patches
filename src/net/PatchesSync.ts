@@ -821,6 +821,12 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
           entry.syncStatus = 'error';
           entry.syncError = existing.syncError;
         }
+        // Rev 0 is either a first download that never finished or a doc the server has no
+        // commits for. Only the second has a stored snapshot, and the replay covers it.
+        if (resume && !entry.isLoaded && entry.syncStatus !== 'error' && (await this._hasStoredSnapshot(doc.docId))) {
+          entry.syncStatus = 'synced';
+          entry.isLoaded = true;
+        }
         syncedEntries[doc.docId] = entry;
       }
 
@@ -1069,6 +1075,16 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
       this.onError.emit(error instanceof Error ? error : new Error(String(error)));
     } finally {
       this._scheduleDegradedSync();
+    }
+  }
+
+  /** Whether a download of this doc has ever been stored, even one that came back empty. */
+  private async _hasStoredSnapshot(docId: string): Promise<boolean> {
+    try {
+      return (await this._getAlgorithm(docId).loadDoc(docId)) !== undefined;
+    } catch (err) {
+      console.warn(`Could not read the stored snapshot of doc ${docId}`, err);
+      return false; // download it again rather than leave it unloaded
     }
   }
 
@@ -1376,9 +1392,18 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
     try {
       // Read the rev the local committed state (and thus pending) sits on BEFORE overwriting it.
       const baseRev = await algorithm.getCommittedRev(docId);
-      this._assertStillSyncing(docId);
+      // A batch the server already committed leaves pending only through this reload, so a stop
+      // must not cut it short: the batch would be sent again. It still may not touch a doc that
+      // was untracked, or a store that another instance has moved on since.
+      const assertMayInstall = async () => {
+        if (resolvedChanges.length > 0 && this.trackedDocs.has(docId)) {
+          if ((await algorithm.getCommittedRev(docId)) === baseRev) return;
+        }
+        this._assertStillSyncing(docId);
+      };
+      await assertMayInstall();
       const snapshot = await this.connection.getDoc(docId);
-      this._assertStillSyncing(docId);
+      await assertMayInstall();
       if (flushPendingFirst && snapshot.rev > 0 && (await algorithm.hasPending(docId))) {
         await this.flushDoc(docId);
         // A foreign broadcast that landed during the flush was parked in the reload buffer
@@ -1435,7 +1460,7 @@ export class PatchesSync extends ReadonlyStoreClass<PatchesSyncState> {
         // Changes past the installed head are excluded: the envelope doesn't contain them, so
         // the normal catch-up path will deliver them and rebase pending against them itself.
         committedTail = (await this.connection.getChangesSince(docId, baseRev)).filter(c => c.rev <= installedRev);
-        this._assertStillSyncing(docId);
+        await assertMayInstall();
         const echoed = new Set(committedTail.map(c => c.id));
         unechoed = resolvedChanges.filter(c => !echoed.has(c.id));
       }

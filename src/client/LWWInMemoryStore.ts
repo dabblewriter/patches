@@ -43,6 +43,8 @@ export class LWWInMemoryStore implements LWWClientStore {
   async getDoc(docId: string): Promise<PatchesSnapshot | undefined> {
     const buf = this.docs.get(docId);
     if (!buf || buf.deleted) return undefined;
+    // Tracked but never stored: nothing to load, as in LWWIndexedDBStore.
+    if (!buf.snapshot && !buf.committedFields.size && !buf.pendingOps.size && !buf.sendingChange) return undefined;
 
     // Start with snapshot state
     let state = buf.snapshot?.state ? { ...buf.snapshot.state } : {};

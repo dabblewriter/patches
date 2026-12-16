@@ -34,6 +34,8 @@ export class OTInMemoryStore implements OTClientStore {
   async getDoc(docId: string): Promise<PatchesSnapshot | undefined> {
     const buf = this.docs.get(docId);
     if (!buf || buf.deleted) return undefined;
+    // Tracked but never stored: nothing to load, as in OTIndexedDBStore.
+    if (!buf.snapshot && !buf.committed.length && !buf.pending.length) return undefined;
 
     const state = applyChanges(buf.snapshot?.state ?? null, buf.committed);
     const committedRev = buf.committed.at(-1)?.rev ?? buf.snapshot?.rev ?? 0;

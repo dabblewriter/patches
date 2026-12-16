@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyChanges } from '../../src/algorithms/ot/shared/applyChanges';
+import { LWWAlgorithm } from '../../src/client/LWWAlgorithm';
+import { LWWInMemoryStore } from '../../src/client/LWWInMemoryStore';
 import { OTAlgorithm } from '../../src/client/OTAlgorithm';
 import { OTInMemoryStore } from '../../src/client/OTInMemoryStore';
 import { Patches } from '../../src/client/Patches';
@@ -249,6 +251,83 @@ describe('PatchesSync races', () => {
       expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v9' }, rev: 9 });
       expect(sync!.docStates.state.doc1.committedRev).toBe(9);
       expect(doc.state).toEqual({ title: 'v9' });
+    });
+  });
+
+  describe('reload that resolves an already committed batch (DAB-2382)', () => {
+    /** Sends one offline edit; the server commits it and asks for a reload, left in flight. */
+    async function startReload() {
+      const store = new OTInMemoryStore();
+      const algorithm = new OTAlgorithm(store);
+      const patches = new Patches({ algorithms: { ot: algorithm } });
+      await patches.trackDocs(['doc1']);
+      await store.savePendingChanges('doc1', [{ ...makeChange(1, 0, '/note', 'mine'), id: 'p1', committedAt: 0 }]);
+      let resolveGetDoc!: (snapshot: any) => void;
+      const connection = makeConnection({
+        commitChanges: vi.fn(async () => ({ changes: [], docReloadRequired: true })),
+        getDoc: vi.fn(() => new Promise(resolve => (resolveGetDoc = resolve))),
+      });
+      sync = new PatchesSync(patches, connection as any);
+      sync.onError(() => {});
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getDoc).toHaveBeenCalledTimes(1));
+      const finish = async () => {
+        resolveGetDoc({ state: { title: 'v1', note: 'mine' }, rev: 2 });
+        await tick();
+      };
+      return { store, algorithm, patches, connection, finish };
+    }
+
+    it('finishes after a disconnect, so the batch is never sent twice', async () => {
+      const { store, algorithm, connection, finish } = await startReload();
+      sync!.disconnect();
+      await finish();
+
+      expect(await algorithm.hasPending('doc1')).toBe(false);
+      expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v1', note: 'mine' }, rev: 2 });
+
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getChangesSince).toHaveBeenCalledWith('doc1', 2));
+      expect(connection.commitChanges).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a store another instance moved on since the disconnect', async () => {
+      const { store, finish } = await startReload();
+      sync!.disconnect();
+      await store.saveDoc('doc1', { state: { title: 'v9', note: 'mine' }, rev: 9 });
+      await finish();
+
+      expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v9', note: 'mine' }, rev: 9 });
+    });
+
+    it('does not bring back a doc untracked meanwhile', async () => {
+      const { store, patches, finish } = await startReload();
+      const saveDoc = vi.spyOn(store, 'saveDoc');
+      await patches.untrackDocs(['doc1']);
+      await finish();
+
+      expect(saveDoc).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resume with docs at rev 0 (DAB-2382)', () => {
+    it.each([
+      ['ot', () => new OTAlgorithm(new OTInMemoryStore())],
+      ['lww', () => new LWWAlgorithm(new LWWInMemoryStore())],
+    ])('downloads one never stored and skips one stored empty (%s)', async (name, makeAlgorithm) => {
+      const algorithm = makeAlgorithm();
+      const patches = new Patches({ algorithms: { [name]: algorithm } as any, defaultAlgorithm: name as any });
+      await patches.trackDocs(['interrupted', 'empty']);
+      await algorithm.store.saveDoc('empty', { state: null, rev: 0 });
+      const connection = makeConnection({ getDoc: vi.fn(async () => ({ state: { title: 'v5' }, rev: 5 })) });
+      sync = new PatchesSync(patches, connection as any);
+      sync['updateState']({ connected: true });
+
+      await (sync as any).syncAllKnownDocs({ resume: true });
+
+      expect(connection.getDoc.mock.calls).toEqual([['interrupted']]);
+      expect(sync.docStates.state.empty).toMatchObject({ syncStatus: 'synced', isLoaded: true });
+      expect(sync.docStates.state.interrupted).toMatchObject({ syncStatus: 'synced', isLoaded: true, committedRev: 5 });
     });
   });
 

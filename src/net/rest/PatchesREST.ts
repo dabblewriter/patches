@@ -20,7 +20,14 @@ import type { ConnectionState } from '../protocol/types.js';
 import { onlineState } from '../websocket/onlineState.js';
 import { normalizeIds } from './utils.js';
 
+/** Total time allowed for a mutating request, response body included. */
 const REQUEST_TIMEOUT_MS = 30_000;
+/**
+ * Longest a GET may go without receiving anything (response headers or a body chunk). Reads
+ * have no total limit: a snapshot can be megabytes, and cutting off a slow download that is
+ * still arriving only makes the retry start again from zero, so it never completes.
+ */
+const READ_IDLE_TIMEOUT_MS = 30_000;
 const CONNECT_TIMEOUT_MS = 30_000;
 /**
  * If no SSE frame (a committed-change/signal/resync event OR the server's periodic
@@ -860,6 +867,23 @@ export class PatchesREST implements PatchesConnection {
       url += `${url.includes('?') ? '&' : '?'}clientId=${this._encodedClientId}`;
     }
 
+    const idle = method === 'GET' ? new IdleTimeout(READ_IDLE_TIMEOUT_MS) : null;
+    try {
+      return await this._request(url, path, method, hasBody, headers, init?.body, idle);
+    } finally {
+      idle?.clear();
+    }
+  }
+
+  private async _request(
+    url: string,
+    path: string,
+    method: string,
+    hasBody: boolean,
+    headers: Record<string, string>,
+    body: any,
+    idle: IdleTimeout | null
+  ): Promise<any> {
     let response: Response;
     try {
       response = await globalThis.fetch(url, {
@@ -869,13 +893,14 @@ export class PatchesREST implements PatchesConnection {
           ...(hasBody ? { 'Content-Type': 'application/json' } : {}),
           ...headers,
         },
-        body: hasBody ? JSON.stringify(init!.body) : undefined,
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        body: hasBody ? JSON.stringify(body) : undefined,
+        signal: idle?.signal ?? AbortSignal.timeout(REQUEST_TIMEOUT_MS),
       });
+      idle?.touch();
     } catch (err) {
       // The request died without an HTTP response — a DNS/TCP/TLS failure or a
-      // CORS-opaque rejection (both a status-less TypeError), or the AbortSignal
-      // timeout above firing. There is no status to classify on and the failure
+      // CORS-opaque rejection (both a status-less TypeError), or the timeout
+      // signal above firing. There is no status to classify on and the failure
       // says nothing about the doc it was for, so type it as connection trouble:
       // PatchesSync defers these to connection-level recovery instead of latching
       // the doc at per-doc 'error' (see NetworkError in ../error.ts).
@@ -904,7 +929,18 @@ export class PatchesREST implements PatchesConnection {
       return undefined;
     }
 
-    return response.json();
+    if (!idle || !response.body) return response.json();
+
+    let text: string;
+    try {
+      text = await readText(response.body, idle);
+    } catch (err) {
+      // The connection stalled or dropped partway through the body: connection trouble,
+      // exactly like the rejection above. A malformed body still throws from the parse below.
+      const message = err instanceof Error ? err.message : String(err);
+      throw new NetworkError(`${method} ${path} failed while reading the response: ${message}`, { cause: err });
+    }
+    return JSON.parse(text);
   }
 
   private _ensureOnlineOfflineListeners(): void {
@@ -947,4 +983,42 @@ export class PatchesREST implements PatchesConnection {
 /** The server refused this clientId as another user's (see `onClientIdRejected`). */
 function isClientIdRejection(err: unknown): boolean {
   return err instanceof StatusError && err.code === 403 && err.data?.code === 'CLIENT_ID_IN_USE';
+}
+
+/** Aborts its signal once `ms` passes without a `touch()`. */
+class IdleTimeout {
+  private controller = new AbortController();
+  private timer: ReturnType<typeof globalThis.setTimeout> | undefined;
+
+  constructor(private ms: number) {
+    this.touch();
+  }
+
+  get signal(): AbortSignal {
+    return this.controller.signal;
+  }
+
+  touch(): void {
+    this.clear();
+    this.timer = globalThis.setTimeout(() => {
+      this.controller.abort(new DOMException(`No data received for ${this.ms}ms`, 'TimeoutError'));
+    }, this.ms);
+  }
+
+  clear(): void {
+    globalThis.clearTimeout(this.timer);
+  }
+}
+
+/** Reads a response body as text, restarting the idle timeout on every chunk. */
+async function readText(body: ReadableStream<Uint8Array>, idle: IdleTimeout): Promise<string> {
+  const reader = body.getReader();
+  const decoder = new TextDecoder();
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return text + decoder.decode();
+    idle.touch();
+    text += decoder.decode(value, { stream: true });
+  }
 }

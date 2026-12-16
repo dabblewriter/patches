@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { applyChanges } from '../../src/algorithms/ot/shared/applyChanges';
+import { LWWAlgorithm } from '../../src/client/LWWAlgorithm';
+import { LWWInMemoryStore } from '../../src/client/LWWInMemoryStore';
 import { OTAlgorithm } from '../../src/client/OTAlgorithm';
 import { OTInMemoryStore } from '../../src/client/OTInMemoryStore';
 import { Patches } from '../../src/client/Patches';
@@ -99,6 +101,233 @@ describe('PatchesSync races', () => {
       expect((await store.getDoc('doc1'))?.state).toEqual({ title: 'v7' });
       expect(connection.getChangesSince).toHaveBeenCalledWith('doc1', 5);
       expect(sync.docStates.state.doc1.syncStatus).toBe('synced');
+    });
+  });
+
+  describe('initial download that outlives its purpose (DAB-2382)', () => {
+    /** Starts a download of doc1 on a fresh store and leaves it in flight. */
+    async function startDownload() {
+      const store = new OTInMemoryStore();
+      const patches = new Patches({ algorithms: { ot: new OTAlgorithm(store) } });
+      await patches.trackDocs(['doc1']);
+      const resolvers: ((snapshot: any) => void)[] = [];
+      const connection = makeConnection({ getDoc: vi.fn(() => new Promise(resolve => resolvers.push(resolve))) });
+      sync = new PatchesSync(patches, connection as any);
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getDoc).toHaveBeenCalledTimes(1));
+      return { store, patches, connection, resolvers };
+    }
+
+    it.each(['untrackDocs', 'deleteDoc'] as const)(
+      'is dropped after %s instead of bringing the doc back',
+      async how => {
+        const { store, patches, resolvers } = await startDownload();
+        const saveDoc = vi.spyOn(store, 'saveDoc');
+        await (how === 'untrackDocs' ? patches.untrackDocs(['doc1']) : patches.deleteDoc('doc1'));
+
+        resolvers[0]({ state: { title: 'v5' }, rev: 5 });
+        await tick();
+
+        expect(saveDoc).not.toHaveBeenCalled();
+        expect(sync!.docStates.state.doc1).toBeUndefined();
+        expect((sync as any)._syncRetryTimers.size).toBe(0);
+      }
+    );
+
+    it('is dropped after disconnect, and the next connect downloads the doc again', async () => {
+      const { store, connection, resolvers } = await startDownload();
+      const saveDoc = vi.spyOn(store, 'saveDoc');
+      sync!.disconnect();
+
+      resolvers[0]({ state: { title: 'v5' }, rev: 5 });
+      await tick();
+      expect(saveDoc).not.toHaveBeenCalled();
+      expect(sync!.docStates.state.doc1.isLoaded).toBe(false);
+
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(resolvers).toHaveLength(2));
+      resolvers[1]({ state: { title: 'v6' }, rev: 6 });
+      await vi.waitFor(() => expect(sync!.docStates.state.doc1.isLoaded).toBe(true));
+      expect((await store.getDoc('doc1'))?.state).toEqual({ title: 'v6' });
+    });
+
+    it.each(['untrack', 'disconnect'])('does not start once an %s has already landed', async how => {
+      const { connection, patches } = await startDownload();
+      (connection.getDoc as any).mockClear();
+      if (how === 'untrack') await patches.untrackDocs(['doc1']);
+      else sync!.disconnect();
+
+      const reload = (sync as any)._reloadDocFromServer('doc1', patches.algorithms.ot, true);
+
+      await expect(reload).rejects.toMatchObject({ name: 'AbortError' });
+      expect(connection.getDoc).not.toHaveBeenCalled();
+    });
+
+    it('is kept when it finishes while offline, so it is not downloaded twice', async () => {
+      const { store, connection, resolvers } = await startDownload();
+      (sync as any)._started = true;
+      connection.onStateChange.emit('disconnected');
+      sync!['updateState']({ online: false });
+
+      resolvers[0]({ state: { title: 'v5' }, rev: 5 });
+
+      await vi.waitFor(async () => expect((await store.getDoc('doc1'))?.rev).toBe(5));
+    });
+
+    it('a catch-up read that ends after disconnect is not applied', async () => {
+      const store = new OTInMemoryStore();
+      const patches = new Patches({ algorithms: { ot: new OTAlgorithm(store) } });
+      await patches.trackDocs(['doc1']);
+      await store.saveDoc('doc1', { state: { title: 'v5' }, rev: 5 });
+      let resolveChanges!: (changes: Change[]) => void;
+      const connection = makeConnection({
+        getChangesSince: vi.fn(() => new Promise<Change[]>(resolve => (resolveChanges = resolve))),
+      });
+      sync = new PatchesSync(patches, connection as any);
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getChangesSince).toHaveBeenCalled());
+
+      sync.disconnect();
+      resolveChanges([makeChange(6, 5, '/title', 'v6')]);
+      await tick();
+
+      expect((await store.getDoc('doc1'))?.rev).toBe(5);
+    });
+
+    it('a reconcile read that ends after disconnect does not install the snapshot', async () => {
+      const store = new OTInMemoryStore();
+      const algorithm = new OTAlgorithm(store);
+      const patches = new Patches({ algorithms: { ot: algorithm } });
+      await patches.trackDocs(['doc1']);
+      await store.saveDoc('doc1', { state: { title: 'v2' }, rev: 2 });
+      await store.savePendingChanges('doc1', [{ ...makeChange(3, 2, '/note', 'mine'), id: 'p1', committedAt: 0 }]);
+      let resolveChanges!: (changes: Change[]) => void;
+      const connection = makeConnection({
+        getDoc: vi.fn(async () => ({ state: { title: 'v5' }, rev: 5 })),
+        getChangesSince: vi.fn(() => new Promise<Change[]>(resolve => (resolveChanges = resolve))),
+      });
+      sync = new PatchesSync(patches, connection as any);
+      (sync as any)._started = true;
+      const saveDoc = vi.spyOn(store, 'saveDoc');
+
+      const reload = (sync as any)._reloadDocFromServer('doc1', algorithm).catch((err: Error) => err);
+      await vi.waitFor(() => expect(connection.getChangesSince).toHaveBeenCalled());
+      sync.disconnect();
+      resolveChanges([3, 4, 5].map(rev => makeChange(rev, rev - 1, '/title', `v${rev}`)));
+
+      expect(await reload).toMatchObject({ name: 'AbortError' });
+      expect(saveDoc).not.toHaveBeenCalled();
+      expect(await algorithm.hasPending('doc1')).toBe(true);
+    });
+
+    it('a gap read for a broadcast parked mid-download is not applied after disconnect', async () => {
+      const { store, connection, resolvers } = await startDownload();
+      let resolveChanges!: (changes: Change[]) => void;
+      (connection.getChangesSince as any).mockImplementation(
+        () => new Promise<Change[]>(resolve => (resolveChanges = resolve))
+      );
+      const c6 = makeChange(6, 5, '/title', 'v6');
+      const c7 = makeChange(7, 6, '/title', 'v7');
+      connection.onChangesCommitted.emit('doc1', [c7]);
+      await tick();
+      resolvers[0]({ state: { title: 'v5' }, rev: 5 });
+      await vi.waitFor(() => expect(connection.getChangesSince).toHaveBeenCalled());
+
+      sync!.disconnect();
+      resolveChanges([c6, c7]);
+      await tick();
+
+      expect(await store.getCommittedRev('doc1')).toBe(5);
+    });
+
+    it('never rewinds a store another instance filled meanwhile', async () => {
+      const { store, patches, resolvers } = await startDownload();
+      const doc = await patches.openDoc<any>('doc1');
+      await store.saveDoc('doc1', { state: { title: 'v9' }, rev: 9 });
+
+      resolvers[0]({ state: { title: 'v5' }, rev: 5 });
+      await vi.waitFor(() => expect(sync!.docStates.state.doc1.syncStatus).toBe('synced'));
+
+      expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v9' }, rev: 9 });
+      expect(sync!.docStates.state.doc1.committedRev).toBe(9);
+      expect(doc.state).toEqual({ title: 'v9' });
+    });
+  });
+
+  describe('reload that resolves an already committed batch (DAB-2382)', () => {
+    /** Sends one offline edit; the server commits it and asks for a reload, left in flight. */
+    async function startReload() {
+      const store = new OTInMemoryStore();
+      const algorithm = new OTAlgorithm(store);
+      const patches = new Patches({ algorithms: { ot: algorithm } });
+      await patches.trackDocs(['doc1']);
+      await store.savePendingChanges('doc1', [{ ...makeChange(1, 0, '/note', 'mine'), id: 'p1', committedAt: 0 }]);
+      let resolveGetDoc!: (snapshot: any) => void;
+      const connection = makeConnection({
+        commitChanges: vi.fn(async () => ({ changes: [], docReloadRequired: true })),
+        getDoc: vi.fn(() => new Promise(resolve => (resolveGetDoc = resolve))),
+      });
+      sync = new PatchesSync(patches, connection as any);
+      sync.onError(() => {});
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getDoc).toHaveBeenCalledTimes(1));
+      const finish = async () => {
+        resolveGetDoc({ state: { title: 'v1', note: 'mine' }, rev: 2 });
+        await tick();
+      };
+      return { store, algorithm, patches, connection, finish };
+    }
+
+    it('finishes after a disconnect, so the batch is never sent twice', async () => {
+      const { store, algorithm, connection, finish } = await startReload();
+      sync!.disconnect();
+      await finish();
+
+      expect(await algorithm.hasPending('doc1')).toBe(false);
+      expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v1', note: 'mine' }, rev: 2 });
+
+      connection.onStateChange.emit('connected');
+      await vi.waitFor(() => expect(connection.getChangesSince).toHaveBeenCalledWith('doc1', 2));
+      expect(connection.commitChanges).toHaveBeenCalledTimes(1);
+    });
+
+    it('leaves a store another instance moved on since the disconnect', async () => {
+      const { store, finish } = await startReload();
+      sync!.disconnect();
+      await store.saveDoc('doc1', { state: { title: 'v9', note: 'mine' }, rev: 9 });
+      await finish();
+
+      expect(await store.getDoc('doc1')).toMatchObject({ state: { title: 'v9', note: 'mine' }, rev: 9 });
+    });
+
+    it('does not bring back a doc untracked meanwhile', async () => {
+      const { store, patches, finish } = await startReload();
+      const saveDoc = vi.spyOn(store, 'saveDoc');
+      await patches.untrackDocs(['doc1']);
+      await finish();
+
+      expect(saveDoc).not.toHaveBeenCalled();
+    });
+  });
+
+  describe('resume with docs at rev 0 (DAB-2382)', () => {
+    it.each([
+      ['ot', () => new OTAlgorithm(new OTInMemoryStore())],
+      ['lww', () => new LWWAlgorithm(new LWWInMemoryStore())],
+    ])('downloads one never stored and skips one stored empty (%s)', async (name, makeAlgorithm) => {
+      const algorithm = makeAlgorithm();
+      const patches = new Patches({ algorithms: { [name]: algorithm } as any, defaultAlgorithm: name as any });
+      await patches.trackDocs(['interrupted', 'empty']);
+      await algorithm.store.saveDoc('empty', { state: null, rev: 0 });
+      const connection = makeConnection({ getDoc: vi.fn(async () => ({ state: { title: 'v5' }, rev: 5 })) });
+      sync = new PatchesSync(patches, connection as any);
+      sync['updateState']({ connected: true });
+
+      await (sync as any).syncAllKnownDocs({ resume: true });
+
+      expect(connection.getDoc.mock.calls).toEqual([['interrupted']]);
+      expect(sync.docStates.state.empty).toMatchObject({ syncStatus: 'synced', isLoaded: true });
+      expect(sync.docStates.state.interrupted).toMatchObject({ syncStatus: 'synced', isLoaded: true, committedRev: 5 });
     });
   });
 

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.35.2](https://github.com/dabblewriter/patches/compare/v0.35.1...v0.35.2) (2026-12-16)
+
+
+### Bug Fixes
+
+* **sync:** finish slow first downloads and resume interrupted ones (DAB-2382) ([35c30d2](https://github.com/dabblewriter/patches/commit/35c30d23379c0f7400511d73f55843b621878d4b))
+* **sync:** finish slow first downloads and resume interrupted ones (DAB-2382) ([98cfccf](https://github.com/dabblewriter/patches/commit/98cfccf53ef5543320a25c4a14949bb18bf770e1))
+
 ## [0.35.1](https://github.com/dabblewriter/patches/compare/v0.35.0...v0.35.1) (2026-12-11)
 
 
